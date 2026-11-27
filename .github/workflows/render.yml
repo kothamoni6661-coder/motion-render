@@ -26,7 +26,7 @@ jobs:
           mkdir -p result
           if ! npx tsc --noEmit > result/tsc.log 2>&1; then
             { echo "TypeScript errors:"; head -c 6000 result/tsc.log; } > result/error.txt
-          elif ! npx remotion render src/index.ts Main result/video.mp4 > result/render.log 2>&1; then
+          elif ! npx remotion render src/index.ts Main result/video.mp4 --crf=12 --image-format=png --x264-preset=medium > result/render.log 2>&1; then
             { echo "Render failed:"; tail -c 6000 result/render.log; } > result/error.txt
           fi
           rm -f result/*.log
