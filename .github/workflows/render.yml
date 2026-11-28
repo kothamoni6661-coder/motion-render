@@ -6,51 +6,149 @@ on:
 permissions: {}
 
 jobs:
-  render:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 15
     permissions:
       contents: read
+    outputs:
+      ok: ${{ steps.check.outputs.ok }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            /*
+            !/public/voiceover.mp3
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - name: Typecheck (generated code never runs here, only compiles)
+        id: check
+        run: |
+          mkdir -p result
+          if npx tsc --noEmit > result/tsc.log 2>&1; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            { echo "TypeScript errors:"; head -c 6000 result/tsc.log; } > result/plan-error.txt
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+          rm -f result/tsc.log
+      - name: Shard plan
+        id: matrix
+        run: |
+          node -e '
+            const j = require("./src/job.json");
+            const n = Math.ceil(j.durationInFrames / j.shardFrames);
+            const include = [];
+            for (let i = 0; i < n; i++) {
+              const a = i * j.shardFrames;
+              const b = Math.min(j.durationInFrames, a + j.shardFrames) - 1;
+              include.push({ i, a, b });
+            }
+            console.log("matrix=" + JSON.stringify({ include }));
+          ' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.check.outputs.ok == 'false'
+        with:
+          name: plan-error
+          path: result/
+          retention-days: 1
+
+  render:
+    needs: plan
+    if: needs.plan.outputs.ok == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          filter: blob:none
+          sparse-checkout: |
+            /*
+            !/public/voiceover.mp3
+          sparse-checkout-cone-mode: false
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
       - run: npm ci
       - run: npx remotion browser ensure
-      - name: Typecheck and render (generated code runs ONLY in this read-only job)
+      - name: Render shard (frames ${{ matrix.a }}-${{ matrix.b }})
         run: |
-          mkdir -p result
-          if ! npx tsc --noEmit > result/tsc.log 2>&1; then
-            { echo "TypeScript errors:"; head -c 6000 result/tsc.log; } > result/error.txt
-          elif ! npx remotion render src/index.ts Main result/video.mp4 --crf=12 --image-format=png --x264-preset=medium > result/render.log 2>&1; then
-            { echo "Render failed:"; tail -c 6000 result/render.log; } > result/error.txt
+          mkdir -p part
+          N=$(printf '%04d' "${{ matrix.i }}")
+          CRF=$(node -p 'require("./src/job.json").crf')
+          if [ "$(node -p 'require("./src/job.json").png')" = "true" ]; then IMG="--image-format=png"; else IMG="--image-format=jpeg --jpeg-quality=100"; fi
+          if ! npx remotion render src/index.ts Main "part/part-$N.mp4" --frames=${{ matrix.a }}-${{ matrix.b }} --muted --crf=$CRF $IMG --x264-preset=medium > part/log.txt 2>&1; then
+            { echo "FRAMES ${{ matrix.a }}-${{ matrix.b }}"; echo "Render failed:"; tail -c 6000 part/log.txt; } > "part/error-$N.txt"
+            rm -f part/part-*.mp4
           fi
-          rm -f result/*.log
+          rm -f part/log.txt
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: result
-          path: result/
+          name: part-${{ matrix.i }}
+          path: part/
           retention-days: 1
 
-  publish:
-    needs: render
-    if: ${{ !cancelled() && needs.render.result == 'success' }}
+  assemble:
+    needs: [plan, render]
+    if: always() && !cancelled()
     runs-on: ubuntu-latest
+    timeout-minutes: 120
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
-          name: result
-          path: result
-      - name: Publish release (tag = job-<id>-<sha7>)
+          pattern: "{part-*,plan-error}"
+          merge-multiple: true
+          path: parts
+      - name: Join the shards and add the voice-over
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -e
+          command -v ffmpeg >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg; }
           ID="${GITHUB_REF_NAME#job/}"
           TAG="job-${ID}-${GITHUB_SHA::7}"
-          gh release create "$TAG" result/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes "automated render result"
+          mkdir -p out
+          if [ -f parts/plan-error.txt ]; then
+            cp parts/plan-error.txt out/error.txt
+          elif ls parts/error-*.txt >/dev/null 2>&1; then
+            cat "$(ls parts/error-*.txt | sort | head -n1)" > out/error.txt
+          elif [ "${{ needs.render.result }}" != "success" ]; then
+            echo "render shards did not finish" >&2
+            exit 1
+          else
+            ls parts/part-*.mp4 | sort | sed "s#^#file '$PWD/#;s#\$#'#" > parts/list.txt
+            ffmpeg -hide_banner -loglevel error -y -f concat -safe 0 -i parts/list.txt -c copy out/silent.mp4
+            if [ "$(node -p 'require("./src/job.json").hasAudio')" = "true" ]; then
+              ffmpeg -hide_banner -loglevel error -y -i out/silent.mp4 -i public/voiceover.mp3 -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k -af apad -shortest out/video.mp4
+            else
+              mv out/silent.mp4 out/video.mp4
+            fi
+            rm -f out/silent.mp4
+            # release assets are limited to 2 GB
+            if [ "$(stat -c %s out/video.mp4)" -gt 1900000000 ]; then
+              ffmpeg -hide_banner -loglevel error -y -i out/video.mp4 -c:v libx264 -crf 26 -preset veryfast -c:a copy out/small.mp4
+              mv out/small.mp4 out/video.mp4
+            fi
+          fi
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --notes "automated render result"
