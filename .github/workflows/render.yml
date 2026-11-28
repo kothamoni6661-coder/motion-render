@@ -91,8 +91,9 @@ jobs:
           mkdir -p part
           N=$(printf '%04d' "${{ matrix.i }}")
           CRF=$(node -p 'require("./src/job.json").crf')
+          PRESET=$(node -p 'require("./src/job.json").preset || "medium"')
           if [ "$(node -p 'require("./src/job.json").png')" = "true" ]; then IMG="--image-format=png"; else IMG="--image-format=jpeg --jpeg-quality=100"; fi
-          if ! npx remotion render src/index.ts Main "part/part-$N.mp4" --frames=${{ matrix.a }}-${{ matrix.b }} --muted --crf=$CRF $IMG --x264-preset=medium > part/log.txt 2>&1; then
+          if ! npx remotion render src/index.ts Main "part/part-$N.mp4" --frames=${{ matrix.a }}-${{ matrix.b }} --muted --crf=$CRF $IMG --x264-preset=$PRESET --pixel-format=yuv420p --color-space=bt709 > part/log.txt 2>&1; then
             { echo "FRAMES ${{ matrix.a }}-${{ matrix.b }}"; echo "Render failed:"; tail -c 6000 part/log.txt; } > "part/error-$N.txt"
             rm -f part/part-*.mp4
           fi
@@ -147,7 +148,7 @@ jobs:
             rm -f out/silent.mp4
             # release assets are limited to 2 GB
             if [ "$(stat -c %s out/video.mp4)" -gt 1900000000 ]; then
-              ffmpeg -hide_banner -loglevel error -y -i out/video.mp4 -c:v libx264 -crf 26 -preset veryfast -c:a copy out/small.mp4
+              ffmpeg -hide_banner -loglevel error -y -i out/video.mp4 -c:v libx264 -crf 22 -preset veryfast -c:a copy out/small.mp4
               mv out/small.mp4 out/video.mp4
             fi
           fi
